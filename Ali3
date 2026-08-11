@@ -1,0 +1,309 @@
+const $ = id => document.getElementById(id);
+
+const video = $("video");
+const overlay = $("overlay");
+const ctx = overlay.getContext("2d");
+const work = $("work");
+const wctx = work.getContext("2d", {willReadFrequently:true});
+
+let stream = null;
+let running = false;
+let frozen = false;
+let calibration = false;
+let selected = 0;
+let dragging = null;
+let lastProcess = 0;
+const PROCESS_MS = 100;
+
+const defaultROIs = [
+  {x:.105,y:.435,w:.235,h:.075},
+  {x:.665,y:.435,w:.235,h:.075},
+  {x:.105,y:.695,w:.235,h:.075},
+  {x:.665,y:.695,w:.235,h:.075}
+];
+
+let rois = JSON.parse(localStorage.getItem("ali-rois") || "null") || structuredClone(defaultROIs);
+
+const histories = [[],[],[],[]];
+const stable = [null,null,null,null];
+const stableConf = [0,0,0,0];
+
+function setStatus(s){ $("status").textContent=s; }
+function clamp(v,a=0,b=1){return Math.max(a,Math.min(b,v));}
+function fmt(n){return n==null?"-----":n.toLocaleString("en-US");}
+
+function saveROIs(){localStorage.setItem("ali-rois",JSON.stringify(rois));}
+
+async function startCamera(){
+  if(stream) return;
+  try{
+    stream = await navigator.mediaDevices.getUserMedia({
+      audio:false,
+      video:{
+        facingMode:{ideal:"environment"},
+        width:{ideal:1920},
+        height:{ideal:1080},
+        frameRate:{ideal:30,max:30}
+      }
+    });
+    video.srcObject=stream;
+    await video.play();
+    running=true;
+    $("hint").classList.add("hidden");
+    setStatus("Camera running");
+    requestAnimationFrame(loop);
+  }catch(e){
+    console.error(e);
+    setStatus("Camera error: " + e.name);
+    $("hint").textContent = "Camera access failed. Open this page over HTTPS and allow Camera in Safari.";
+  }
+}
+
+function resizeCanvas(){
+  const r=video.getBoundingClientRect();
+  overlay.width=Math.max(1,Math.round(r.width*devicePixelRatio));
+  overlay.height=Math.max(1,Math.round(r.height*devicePixelRatio));
+  overlay.style.width=r.width+"px";
+  overlay.style.height=r.height+"px";
+  drawROIs();
+}
+
+function drawROIs(){
+  const W=overlay.width,H=overlay.height;
+  ctx.clearRect(0,0,W,H);
+  ctx.save();
+  ctx.scale(devicePixelRatio,devicePixelRatio);
+  const rect=video.getBoundingClientRect();
+  for(let i=0;i<4;i++){
+    const r=rois[i];
+    const x=r.x*rect.width,y=r.y*rect.height,w=r.w*rect.width,h=r.h*rect.height;
+    ctx.fillStyle=i===selected&&calibration?"rgba(22,119,255,.22)":"rgba(22,119,255,.08)";
+    ctx.strokeStyle=i===selected&&calibration?"#fff":"#36a3ff";
+    ctx.lineWidth=calibration&&i===selected?3:2;
+    ctx.fillRect(x,y,w,h);ctx.strokeRect(x,y,w,h);
+    ctx.font="700 16px -apple-system";
+    ctx.fillStyle="#fff";ctx.fillText("P"+(i+1),x+5,Math.max(18,y-5));
+  }
+  ctx.restore();
+}
+
+function pointerPos(e){
+  const r=overlay.getBoundingClientRect();
+  const p=e.touches?e.touches[0]:e;
+  return {x:clamp((p.clientX-r.left)/r.width),y:clamp((p.clientY-r.top)/r.height)};
+}
+
+function hitTest(p){
+  for(let i=0;i<4;i++){
+    const r=rois[i];
+    if(p.x>=r.x&&p.x<=r.x+r.w&&p.y>=r.y&&p.y<=r.y+r.h)return i;
+  }
+  return -1;
+}
+
+function pointerDown(e){
+  if(!calibration)return;
+  e.preventDefault();
+  const p=pointerPos(e),i=hitTest(p);
+  if(i>=0){selected=i;dragging={i,ox:p.x-rois[i].x,oy:p.y-rois[i].y};drawROIs();}
+}
+function pointerMove(e){
+  if(!dragging)return;
+  e.preventDefault();
+  const p=pointerPos(e),r=rois[dragging.i];
+  r.x=clamp(p.x-dragging.ox,0,1-r.w);
+  r.y=clamp(p.y-dragging.oy,0,1-r.h);
+  saveROIs();drawROIs();
+}
+function pointerUp(){dragging=null;}
+
+overlay.addEventListener("pointerdown",pointerDown);
+overlay.addEventListener("pointermove",pointerMove);
+overlay.addEventListener("pointerup",pointerUp);
+overlay.addEventListener("pointercancel",pointerUp);
+window.addEventListener("resize",resizeCanvas);
+
+$("cameraBtn").onclick=()=>{
+  if(stream){stopCamera();}else startCamera();
+};
+function stopCamera(){
+  stream?.getTracks().forEach(t=>t.stop());
+  stream=null;running=false;setStatus("Camera off");
+}
+
+$("calibrateBtn").onclick=()=>{
+  calibration=!calibration;
+  $("calibrationHelp").classList.toggle("hidden",!calibration);
+  $("calibrateBtn").textContent=calibration?"Done Calibration":"Calibration";
+  setStatus(calibration?"Calibration mode":"Camera running");
+  drawROIs();
+};
+$("resetBtn").onclick=()=>{
+  rois=structuredClone(defaultROIs);saveROIs();drawROIs();
+  histories.forEach(h=>h.splice(0));for(let i=0;i<4;i++){stable[i]=null;stableConf[i]=0;}
+};
+$("freezeBtn").onclick=()=>{
+  frozen=!frozen;
+  $("freezeBtn").textContent=frozen?"Resume":"Freeze";
+};
+$("snapshotBtn").onclick=saveDebugFrame;
+
+function loop(t){
+  if(!running)return;
+  resizeCanvas();
+  if(!frozen && t-lastProcess>=PROCESS_MS && video.readyState>=2){
+    lastProcess=t;processFrame();
+  }
+  requestAnimationFrame(loop);
+}
+
+function processFrame(){
+  const vw=video.videoWidth,vh=video.videoHeight;
+  if(!vw||!vh)return;
+  work.width=vw;work.height=vh;
+  wctx.drawImage(video,0,0,vw,vh);
+
+  for(let i=0;i<4;i++){
+    const r=rois[i];
+    const x=Math.round(r.x*vw),y=Math.round(r.y*vh);
+    const ww=Math.max(10,Math.round(r.w*vw)),hh=Math.max(8,Math.round(r.h*vh));
+    const image=wctx.getImageData(x,y,ww,hh);
+    const result=readScore(image.data,ww,hh);
+    updatePlayer(i,result);
+  }
+}
+
+function readScore(data,width,height){
+  // Local grayscale + adaptive polarity. We sample the central 88% of each
+  // digit region and compare seven-segment masks.
+  const gray=new Float32Array(width*height);
+  let mean=0;
+  for(let i=0,p=0;i<data.length;i+=4,p++){
+    const v=.299*data[i]+.587*data[i+1]+.114*data[i+2];
+    gray[p]=v;mean+=v;
+  }
+  mean/=gray.length;
+
+  // The ALI reference photos suggest a bright display field. We test both
+  // polarities so this remains usable if the live display behaves differently.
+  const a=recognizePolarity(gray,width,height,true);
+  const b=recognizePolarity(gray,width,height,false);
+  return a.conf>=b.conf?a:b;
+}
+
+const patterns={
+  "1111110":0,
+  "0110000":1,
+  "1101101":2,
+  "1111001":3,
+  "0110011":4,
+  "1011011":5,
+  "1011111":6,
+  "1110000":7,
+  "1111111":8,
+  "1111011":9
+};
+
+function recognizePolarity(gray,width,height,brightOn){
+  const count=5;
+  const gap=Math.max(1,Math.floor(width*.015));
+  const usable=width-gap*(count-1);
+  const dw=Math.floor(usable/count);
+  let digits=[],conf=[];
+  for(let d=0;d<count;d++){
+    const x=d*(dw+gap);
+    const res=recognizeDigit(gray,width,height,x,0,dw,height,brightOn);
+    if(res.digit==null)return {value:null,conf:Math.max(0,Math.min(...conf,0.25))};
+    digits.push(res.digit);conf.push(res.conf);
+  }
+  return {value:digits.reduce((n,d)=>n*10+d,0),conf:Math.min(...conf)};
+}
+
+function recognizeDigit(gray,sw,sh,x,y,w,h,brightOn){
+  // Segment sampling rectangles. The exact thresholds are deliberately
+  // conservative and are intended to be tuned using live ALI frames.
+  const boxes=[
+    [.20,.04,.60,.18], // a
+    [.68,.14,.20,.30], // b
+    [.68,.55,.20,.30], // c
+    [.20,.78,.60,.18], // d
+    [.12,.55,.20,.30], // e
+    [.12,.14,.20,.30], // f
+    [.20,.40,.60,.18]  // g
+  ];
+  let bits="",qualities=[];
+  for(const q of boxes){
+    const sx=x+Math.floor(q[0]*w),sy=y+Math.floor(q[1]*h);
+    const ex=x+Math.min(w,Math.floor((q[0]+q[2])*w));
+    const ey=y+Math.min(h,Math.floor((q[1]+q[3])*h));
+    let sum=0,n=0;
+    for(let yy=sy;yy<ey;yy++){
+      for(let xx=sx;xx<ex;xx++){sum+=gray[yy*sw+xx];n++;}
+    }
+    const avg=sum/Math.max(1,n)/255;
+    const on=brightOn ? avg>.58 : avg<.42;
+    bits+=on?"1":"0";
+    const qv=brightOn ? avg : 1-avg;
+    qualities.push(on?qv:1-qv);
+  }
+  let best=null,bestScore=-1;
+  for(const [mask,digit] of Object.entries(patterns)){
+    let matches=0,extra=0,missing=0;
+    for(let i=0;i<7;i++){
+      if(mask[i]===bits[i])matches++;
+      else if(bits[i]==="1")extra++;
+      else missing++;
+    }
+    const score=matches/7-.07*(extra+missing);
+    if(score>bestScore){bestScore=score;best=digit;}
+  }
+  return {digit:best,conf:Math.max(0,Math.min(1,bestScore))};
+}
+
+function updatePlayer(i,result){
+  if(result.value==null||result.conf<.48){
+    $("conf"+i).textContent=Math.round(result.conf*100)+"%";
+    return;
+  }
+  const h=histories[i];
+  h.push({v:result.value,c:result.conf,t:performance.now()});
+  while(h.length>10)h.shift();
+
+  // Pick the value with the strongest repeated evidence.
+  const groups=new Map();
+  for(const s of h){
+    if(!groups.has(s.v))groups.set(s.v,[]);
+    groups.get(s.v).push(s);
+  }
+  let bestV=null,bestScore=-1,bestArr=[];
+  for(const [v,arr] of groups){
+    const score=arr.length*(arr.reduce((a,s)=>a+s.c,0)/arr.length);
+    if(score>bestScore){bestScore=score;bestV=v;bestArr=arr;}
+  }
+  const avg=bestArr.length?bestArr.reduce((a,s)=>a+s.c,0)/bestArr.length:0;
+  if(bestArr.length>=4&&avg>=.62){
+    stable[i]=bestV;stableConf[i]=avg;
+  }
+  $("score"+i).textContent=fmt(stable[i]);
+  $("conf"+i).textContent=Math.round((stable[i]==null?result.conf:stableConf[i])*100)+"%";
+  $("debugText").textContent=`P${i+1}: raw ${fmt(result.value)} • ${Math.round(result.conf*100)}%`;
+}
+
+function saveDebugFrame(){
+  if(!video.videoWidth)return;
+  const c=document.createElement("canvas");
+  c.width=video.videoWidth;c.height=video.videoHeight;
+  c.getContext("2d").drawImage(video,0,0);
+  c.toBlob(blob=>{
+    if(!blob)return;
+    const a=document.createElement("a");
+    a.href=URL.createObjectURL(blob);
+    a.download="ali-debug-"+Date.now()+".jpg";
+    a.click();
+    setTimeout(()=>URL.revokeObjectURL(a.href),1000);
+  },"image/jpeg",.92);
+}
+
+if("serviceWorker" in navigator){
+  window.addEventListener("load",()=>navigator.serviceWorker.register("./sw.js").catch(console.warn));
+}
